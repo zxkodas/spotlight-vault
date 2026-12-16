@@ -1,4 +1,5 @@
-use crate::db::{Db, Photo, fold};
+use crate::api;
+use crate::db::{Db, Order, Photo, fold};
 use crate::fetch::{self, Progress};
 use crate::textures::{Request, Slot, Textures};
 use crate::win;
@@ -7,9 +8,10 @@ use eframe::egui::{
     FontDefinitions, FontFamily, FontId, Frame, Key, Layout, Margin, Panel, Pos2, Rect, Response, RichText, Role,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextStyle, Ui, Vec2, WidgetInfo, pos2, vec2,
 };
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,8 @@ const INK: Color32 = Color32::from_rgb(20, 16, 8);
 const GAP: f32 = 3.0;
 const CELL_WIDTH: f32 = 280.0;
 const INFO_WIDTH: f32 = 340.0;
+const ORDER_WIDTH: f32 = 130.0;
+const DATING: &str = "Looking up when the photos were uploaded.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
@@ -40,7 +44,9 @@ enum Event {
     Fetching(Progress),
     FetchEnded(Result<Progress, String>),
     Daily(Result<bool, String>),
-    Note(String),
+    Dated(Result<(), String>),
+    /// `saved` is the name and size of the 4K file, if the vault has it now.
+    Saved { id: String, saved: Option<(String, u64)>, note: String },
 }
 
 /// A fetch in another process, such as the daily task.
@@ -62,6 +68,7 @@ pub struct App {
     photos: Vec<Photo>,
     shown: Vec<usize>,
     filter: Filter,
+    order: Order,
     query: String,
     selected: usize,
     viewing: bool,
@@ -80,6 +87,11 @@ pub struct App {
     fill_done: bool,
     daily: Option<bool>,
     note: String,
+    noted: Instant,
+    /// Photos whose 4K file is on its way.
+    saving: HashSet<String>,
+    /// Counts the clicks on Set as wallpaper, so a slow download cannot undo a later choice.
+    wallpaper_turn: Arc<AtomicU32>,
     stale: bool,
     loaded: Instant,
 }
@@ -130,12 +142,18 @@ impl eframe::App for Broken {
 impl App {
     pub fn new(ctx: &Context, root: PathBuf) -> Result<Self, String> {
         let db = Db::open(&root)?;
+        fetch::remove_partial_files(&root);
         let (send, events) = channel();
         let mut app = Self {
             fill_done: db.meta("fill_done")? == 1,
             photos: Vec::new(),
             shown: Vec::new(),
             filter: Filter::All,
+            order: match db.meta("order")? {
+                1 => Order::Newest,
+                2 => Order::Oldest,
+                _ => Order::Arrival,
+            },
             query: String::new(),
             selected: 0,
             viewing: false,
@@ -144,8 +162,9 @@ impl App {
             columns: 1,
             page_rows: 1,
             keys: Vec::new(),
-            thumbs: Textures::new(ctx, 2, 160),
-            large: Textures::new(ctx, 1, 3),
+            // Most of these wait for a download, so there are more of them than the PC needs for decoding.
+            thumbs: Textures::new(ctx, 6, 160),
+            large: Textures::new(ctx, 1, 4),
             send,
             events,
             fetch: None,
@@ -153,12 +172,16 @@ impl App {
             probed: None,
             daily: None,
             note: String::new(),
+            noted: Instant::now(),
+            saving: HashSet::new(),
+            wallpaper_turn: Arc::default(),
             stale: false,
             loaded: Instant::now(),
             root,
             db,
         };
         app.reload();
+        app.look_up_dates(ctx);
         app.in_background(ctx, |_| Event::Daily(Ok(win::daily_task_exists())));
         Ok(app)
     }
@@ -171,18 +194,28 @@ impl App {
         });
     }
 
+    fn say(&mut self, note: impl Into<String>) {
+        self.note = note.into();
+        self.noted = Instant::now();
+    }
+
     fn reload(&mut self) {
-        match self.db.photos() {
+        let current = self.current().map(|p| p.id.clone());
+        match self.db.photos(self.order) {
             Ok(photos) => self.photos = photos,
-            Err(e) => self.note = format!("The photo list could not be read: {e}"),
+            Err(e) => self.say(format!("The photo list could not be read: {e}")),
         }
         self.stale = false;
         self.loaded = Instant::now();
-        self.refilter();
+        self.refilter_keeping(current);
     }
 
     fn refilter(&mut self) {
         let current = self.current().map(|p| p.id.clone());
+        self.refilter_keeping(current);
+    }
+
+    fn refilter_keeping(&mut self, current: Option<String>) {
         let query = fold(&self.query);
         let words: Vec<&str> = query.split_whitespace().collect();
         self.shown = (0..self.photos.len())
@@ -201,14 +234,41 @@ impl App {
             .unwrap_or(0);
     }
 
+    fn sort_by(&mut self, order: Order, ctx: &Context) {
+        self.order = order;
+        if let Err(e) = self.db.set_meta("order", order as u32) {
+            self.say(format!("The sort order was not saved: {e}."));
+        }
+        self.reload();
+        self.back_to_top();
+        self.look_up_dates(ctx);
+    }
+
+    fn look_up_dates(&mut self, ctx: &Context) {
+        if self.order != Order::Arrival && self.photos.iter().any(|p| p.uploaded.is_none()) {
+            self.say(DATING);
+            self.in_background(ctx, |root| Event::Dated(fetch::look_up_dates(root)));
+        }
+    }
+
+    fn back_to_top(&mut self) {
+        self.selected = 0;
+        self.scroll_to_selected = true;
+    }
+
+    #[cfg(test)]
+    pub fn upload_dates(&self) -> Vec<Option<String>> {
+        self.shown.iter().map(|&i| self.photos[i].uploaded.clone()).collect()
+    }
+
     #[cfg(test)]
     pub fn count(&self) -> usize {
         self.photos.len()
     }
 
     #[cfg(test)]
-    pub fn first_file(&self) -> String {
-        self.photos[self.shown[0]].file.clone()
+    pub fn first(&self) -> &Photo {
+        &self.photos[self.shown[0]]
     }
 
     fn current(&self) -> Option<&Photo> {
@@ -244,20 +304,44 @@ impl App {
                     self.fetch = None;
                     self.stale = true;
                     self.fill_done = self.db.meta("fill_done").unwrap_or(0) == 1;
-                    self.note = match result {
+                    self.say(match result {
                         Err(e) => format!("Fetching stopped: {e}."),
                         Ok(p) if p.stopped => format!("Paused. {} added this time.", photos(p.added as usize)),
                         Ok(p) if p.first_fill => format!("First fill finished. {} added this time.", photos(p.added as usize)),
                         Ok(p) if p.added == 0 => "No new photos this time.".into(),
                         Ok(p) => format!("{} added.", photos(p.added as usize)),
-                    };
+                    });
                 }
                 Event::Daily(Ok(on)) => self.daily = Some(on),
                 Event::Daily(Err(e)) => {
                     self.daily = Some(win::daily_task_exists());
-                    self.note = format!("Windows did not change the daily task: {e}");
+                    self.say(format!("Windows did not change the daily task: {e}"));
                 }
-                Event::Note(note) => self.note = note,
+                Event::Dated(result) => {
+                    match result {
+                        Ok(()) if self.note == DATING => self.note.clear(),
+                        Ok(()) => {}
+                        Err(e) => self.say(format!("Some photos have no date yet: {e}.")),
+                    }
+                    self.stale = true;
+                    if !self.viewing {
+                        self.reload();
+                        self.back_to_top();
+                    }
+                }
+                Event::Saved { id, saved, note } => {
+                    self.saving.remove(&id);
+                    if let Some((file, bytes)) = saved {
+                        self.thumbs.retry(&id);
+                        self.large.retry(&key(&fetch::images_dir(&self.root).join(&file)));
+                        if let Some(photo) = self.photos.iter_mut().find(|p| p.id == id) {
+                            (photo.file, photo.bytes) = (Some(file), bytes);
+                        }
+                    }
+                    if !note.is_empty() {
+                        self.say(note);
+                    }
+                }
             }
         }
         self.probe_elsewhere(ctx);
@@ -338,7 +422,7 @@ impl App {
             ui.label(RichText::new("Spotlight Vault").font(semibold(16.0)).color(TEXT));
             ui.add_space(10.0);
             let label = ui.label(RichText::new("Search").color(QUIET));
-            let filters = 250.0;
+            let filters = 250.0 + ORDER_WIDTH;
             let search = TextEdit::singleline(&mut self.query)
                 .id(search_id())
                 .hint_text(RichText::new("places and stories").color(QUIET))
@@ -358,6 +442,20 @@ impl App {
                         self.scroll_to_selected = true;
                     }
                 }
+                let mut order = self.order;
+                egui::ComboBox::from_id_salt("order")
+                    .width(ORDER_WIDTH)
+                    .selected_text(order_name(order))
+                    .show_ui(ui, |ui| {
+                        for choice in [Order::Arrival, Order::Newest, Order::Oldest] {
+                            ui.selectable_value(&mut order, choice, order_name(choice));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Sort photos by when Microsoft uploaded them");
+                if order != self.order {
+                    self.sort_by(order, ui.ctx());
+                }
             });
         });
     }
@@ -365,8 +463,13 @@ impl App {
     fn bottom_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal_centered(|ui| {
-            let bytes: u64 = self.photos.iter().map(|p| p.bytes).sum();
-            ui.label(format!("{}, {}", photos(self.photos.len()), size(bytes)));
+            let mut count = photos(self.photos.len());
+            let full = self.photos.iter().filter(|p| p.file.is_some());
+            let (files, bytes) = full.fold((0, 0), |(files, bytes), p| (files + 1, bytes + p.bytes));
+            if files > 0 {
+                count += &format!(", {files} in 4K ({})", size(bytes));
+            }
+            ui.label(count);
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 match &self.fetch {
@@ -381,7 +484,7 @@ impl App {
                         if ui.add_enabled(running, button("Pause")).clicked() {
                             match fetch::pause_other(&self.root) {
                                 Ok(()) => self.elsewhere = Elsewhere::Pausing,
-                                Err(e) => self.note = format!("The fetch was not paused: {e}."),
+                                Err(e) => self.say(format!("The fetch was not paused: {e}.")),
                             }
                         }
                     }
@@ -422,22 +525,25 @@ impl App {
     }
 
     fn status(&self) -> String {
+        // The answer to a click comes before the progress of a fetch, for a moment.
+        if !self.note.is_empty() && self.noted.elapsed() < Duration::from_secs(6) {
+            return self.note.clone();
+        }
         let Some(fetch) = &self.fetch else {
             return match self.elsewhere {
                 Elsewhere::Idle => self.note.clone(),
                 Elsewhere::Running => "Fetching in the background. Photos appear here as they arrive.".into(),
-                Elsewhere::Pausing => "Pausing after the current photos.".into(),
+                Elsewhere::Pausing => "Pausing after the current check.".into(),
             };
         };
         let p = &fetch.progress;
         if fetch.stop.load(Relaxed) {
-            return "Pausing after the current photos.".into();
+            return "Pausing after the current check.".into();
         }
-        let failed = if p.failed > 0 { format!(", {} to retry later", p.failed) } else { String::new() };
         if p.first_fill {
-            format!("First fill: {} added, {} waiting, {} checks done{failed}", p.added, p.waiting, p.requests)
+            format!("First fill: {} added, {} checks done", p.added, p.requests)
         } else {
-            format!("Looking for new photos: {} added{failed}", p.added)
+            format!("Looking for new photos: {} added", p.added)
         }
     }
 
@@ -481,23 +587,18 @@ impl App {
                 let photo = &self.photos[self.shown[i]];
                 let rect = cell(i);
                 let painter = ui.painter_at(rect);
+                wanted.push(thumb_request(&self.root, photo));
                 match self.thumbs.get(&photo.id) {
                     Some(Slot::Ready(texture)) => {
                         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                         painter.image(texture.id(), rect, uv, Color32::WHITE);
                     }
-                    Some(Slot::Failed) => {
+                    Some(Slot::Failed(_)) => {
                         painter.rect_filled(rect, 0, FIELD);
                         painter.text(rect.center(), Align2::CENTER_CENTER, "No preview", FontId::proportional(14.0), QUIET);
                     }
                     None => {
                         painter.rect_filled(rect, 0, PANEL);
-                        wanted.push(Request {
-                            key: photo.id.clone(),
-                            path: fetch::thumb_path(&self.root, &photo.id),
-                            source: Some(fetch::images_dir(&self.root).join(&photo.file)),
-                            fit: [480, 270],
-                        });
                     }
                 }
                 if photo.favorite {
@@ -551,12 +652,12 @@ impl App {
     fn empty(&mut self, ui: &mut Ui) {
         if self.photos.is_empty() {
             if self.fetch.is_some() || self.elsewhere != Elsewhere::Idle {
-                message(ui, "Downloading the first photos", "They appear here as soon as they are saved.");
+                message(ui, "Looking for the first photos", "They appear here as soon as they are found.");
             } else {
                 message(
                     ui,
                     "The vault is empty",
-                    "The first fill downloads Spotlight photos from Microsoft, about 2 MB each. You can pause it and carry on later. Choose Start first fill below.",
+                    "The first fill makes a list of Spotlight photos. Each one is downloaded when you scroll to it, and saved in 4K when you set it as your wallpaper. Choose Start first fill below.",
                 );
             }
         } else if !self.query.trim().is_empty() {
@@ -583,7 +684,7 @@ impl App {
     fn photo_info(&mut self, ui: &mut Ui) {
         let Some(photo) = self.current().cloned() else { return };
         let ctx = ui.ctx().clone();
-        let path = fetch::images_dir(&self.root).join(&photo.file);
+        let saving = self.saving.contains(&photo.id);
 
         ui.horizontal(|ui| {
             if ui.add(button("Back to grid")).clicked() {
@@ -597,15 +698,9 @@ impl App {
         ui.label(RichText::new(&photo.place).font(semibold(23.0)).color(TEXT));
         ui.add_space(18.0);
 
-        if primary_wide(ui, "Set as wallpaper").clicked() {
-            let place = photo.place.clone();
-            let path = path.clone();
-            self.in_background(&ctx, move |_| {
-                Event::Note(match win::set_wallpaper(&path) {
-                    Ok(()) => format!("Wallpaper set: {place}."),
-                    Err(e) => format!("The wallpaper was not changed: {e}."),
-                })
-            });
+        let wallpaper = if saving && photo.file.is_none() { "Downloading in 4K" } else { "Set as wallpaper" };
+        if ui.add_enabled_ui(!saving, |ui| primary_wide(ui, wallpaper)).inner.clicked() {
+            self.save_full(photo.clone(), true, &ctx);
         }
         ui.add_space(4.0);
         let favorite = if photo.favorite { "Remove from favorites" } else { "Add to favorites" };
@@ -615,14 +710,19 @@ impl App {
                     let i = self.shown[self.selected];
                     self.photos[i].favorite = !photo.favorite;
                 }
-                Err(e) => self.note = format!("The favorite was not saved: {e}."),
+                Err(e) => self.say(format!("The favorite was not saved: {e}.")),
             }
         }
         ui.add_space(4.0);
-        if ui.add_sized([ui.available_width(), 34.0], button("Show in folder")).clicked()
-            && let Err(e) = win::show_in_folder(&path)
-        {
-            self.note = format!("The folder did not open: {e}.");
+        let full = vec2(ui.available_width(), 34.0);
+        if let Some(file) = &photo.file {
+            if ui.add_sized(full, button("Show in folder")).clicked()
+                && let Err(e) = win::show_in_folder(&fetch::images_dir(&self.root).join(file))
+            {
+                self.say(format!("The folder did not open: {e}."));
+            }
+        } else if ui.add_enabled_ui(!saving, |ui| ui.add_sized(full, button("Save in 4K"))).inner.clicked() {
+            self.save_full(photo.clone(), false, &ctx);
         }
         ui.add_space(22.0);
 
@@ -643,58 +743,97 @@ impl App {
             ui.label(RichText::new(&photo.story).size(15.0).color(TEXT).line_height(Some(22.0)));
             ui.add_space(14.0);
             ui.label(RichText::new(&photo.credit).size(13.0).color(QUIET));
+            if let Some(date) = photo.uploaded.as_deref().and_then(api::readable_date) {
+                ui.label(RichText::new(format!("Uploaded by Microsoft on {date}")).size(13.0).color(QUIET));
+            }
+        });
+    }
+
+    /// Puts the 4K file in the vault if it is not there yet, and then makes it the wallpaper if asked to.
+    fn save_full(&mut self, photo: Photo, wallpaper: bool, ctx: &Context) {
+        self.saving.insert(photo.id.clone());
+        let turns = self.wallpaper_turn.clone();
+        let turn = if wallpaper { turns.fetch_add(1, Relaxed) + 1 } else { 0 };
+        self.in_background(ctx, move |root| {
+            let images = fetch::images_dir(root);
+            let saved = match photo.file.filter(|file| images.join(file).is_file()) {
+                Some(file) => Ok((file, photo.bytes)),
+                None => fetch::save_full(root, &photo.id, &photo.place, &photo.image_url),
+            };
+            let note = match &saved {
+                Ok((file, _)) if !wallpaper => format!("Saved as images\\{file}."),
+                // Another photo was chosen while this one was downloading.
+                Ok(_) if turns.load(Relaxed) != turn => String::new(),
+                Ok((file, _)) => match win::set_wallpaper(&images.join(file)) {
+                    Ok(()) => format!("Wallpaper set: {}.", photo.place),
+                    Err(e) => format!("The wallpaper was not changed: {e}."),
+                },
+                Err(e) if wallpaper => format!("The wallpaper was not changed: {e}."),
+                Err(e) => format!("The photo was not saved: {e}."),
+            };
+            Event::Saved { id: photo.id, saved: saved.ok(), note }
         });
     }
 
     fn photo_view(&mut self, ui: &mut Ui) {
         let Some(photo) = self.current().cloned() else { return };
+        let next = self.shown.get(self.selected + 1).map(|&i| self.photos[i].clone());
         let area = ui.max_rect();
         let photo_rect = fit(area, 16.0 / 9.0);
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
+        // Only `thumbs` downloads previews, so a photo opened before its tile was ready is not downloaded twice.
+        let both = || next.iter().chain([&photo]);
+        self.thumbs.want(both().map(|p| thumb_request(&self.root, p)).collect());
         let screen = ui.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0)) * ui.pixels_per_point();
-        let request = |p: &Photo| Request {
-            key: p.id.clone(),
-            path: fetch::images_dir(&self.root).join(&p.file),
-            source: None,
-            fit: [screen.x as u32, screen.y as u32],
-        };
-        let next = self.shown.get(self.selected + 1).map(|&i| request(&self.photos[i]));
-        let wanted = next.into_iter().chain([request(&photo)]).collect();
+        let wanted = both().filter_map(|p| {
+            let path = match &p.file {
+                Some(file) => fetch::images_dir(&self.root).join(file),
+                None if matches!(self.thumbs.get(&p.id), Some(Slot::Ready(_))) => fetch::thumb_path(&self.root, &p.id),
+                None => return None,
+            };
+            Some(Request { key: key(&path), path, source: None, url: None, fit: [screen.x as u32, screen.y as u32] })
+        });
+        self.large.want(wanted.collect());
 
-        let mut failed = false;
-        match self.large.get(&photo.id) {
-            Some(Slot::Ready(texture)) => {
-                ui.painter().image(texture.id(), photo_rect, uv, Color32::WHITE);
+        // Whatever is ready stands in, stretched, until something sharper is.
+        let full = photo.file.as_ref().map(|file| key(&fetch::images_dir(&self.root).join(file)));
+        let preview = key(&fetch::thumb_path(&self.root, &photo.id));
+        let mut best = None;
+        let mut damaged = false;
+        for name in full.iter().chain([&preview]) {
+            match self.large.get(name) {
+                Some(Slot::Ready(texture)) if best.is_none() => best = Some(texture.id()),
+                Some(Slot::Failed(_)) => damaged |= full.as_ref() == Some(name),
+                _ => {}
             }
-            Some(Slot::Failed) => failed = true,
-            // The preview stands in, stretched, until the full photo is ready.
-            None => match self.thumbs.get(&photo.id) {
-                Some(Slot::Ready(texture)) => {
-                    ui.painter().image(texture.id(), photo_rect, uv, Color32::WHITE);
-                }
-                _ => {
-                    ui.painter().text(area.center(), Align2::CENTER_CENTER, "Loading photo", FontId::proportional(15.0), QUIET);
-                }
-            },
         }
-        self.large.want(wanted);
+        let mut no_preview = false;
+        match self.thumbs.get(&photo.id) {
+            Some(Slot::Ready(texture)) if best.is_none() => best = Some(texture.id()),
+            Some(Slot::Failed(_)) => no_preview = true,
+            _ => {}
+        }
 
-        if failed {
-            let body = format!("images\\{} is missing or damaged.", photo.file);
-            if message_with(ui, "This photo cannot be shown", &body, "Download again") {
-                match self.db.download_again(&photo.id) {
-                    Ok(()) => {
-                        self.large.forget(&photo.id);
-                        self.close_photo(ui.ctx());
-                        self.stale = true;
-                        if self.fetch.is_none() && self.elsewhere == Elsewhere::Idle {
-                            self.start_fetch(ui.ctx());
-                        }
-                    }
-                    Err(e) => self.note = format!("The photo was not queued: {e}."),
-                }
+        if damaged {
+            if self.saving.contains(&photo.id) {
+                message(ui, "Downloading this photo again", "It appears here as soon as it is saved.");
+                return;
             }
+            let body = format!("images\\{} is missing or damaged.", photo.file.as_deref().unwrap_or_default());
+            if message_with(ui, "This photo cannot be shown", &body, "Download again") {
+                self.save_full(Photo { file: None, ..photo }, false, ui.ctx());
+            }
+        } else if let Some(texture) = best {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().image(texture, photo_rect, uv, Color32::WHITE);
+        } else if no_preview {
+            message(
+                ui,
+                "This photo could not be downloaded",
+                "Check your internet connection. The app tries again every 30 seconds while the photo is open.",
+            );
+        } else {
+            ui.painter().text(area.center(), Align2::CENTER_CENTER, "Loading photo", FontId::proportional(15.0), QUIET);
         }
     }
 }
@@ -760,9 +899,31 @@ fn grid_id() -> egui::Id {
     egui::Id::unique("photo grid")
 }
 
+fn key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn thumb_request(root: &Path, photo: &Photo) -> Request {
+    Request {
+        key: photo.id.clone(),
+        path: fetch::thumb_path(root, &photo.id),
+        source: photo.file.as_ref().map(|file| fetch::images_dir(root).join(file)),
+        url: Some(photo.image_url.clone()),
+        fit: [480, 270],
+    }
+}
+
 fn fit(area: Rect, aspect: f32) -> Rect {
     let width = area.width().min(area.height() * aspect);
     Rect::from_center_size(area.center(), vec2(width, width / aspect))
+}
+
+fn order_name(order: Order) -> &'static str {
+    match order {
+        Order::Arrival => "Default order",
+        Order::Newest => "Newest first",
+        Order::Oldest => "Oldest first",
+    }
 }
 
 fn photos(n: usize) -> String {

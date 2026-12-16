@@ -5,6 +5,11 @@ use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 const HOSTS: [&str; 2] = ["fd.api.iris.microsoft.com", "arc.msn.com"];
 
+const MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
     pub id: String,
@@ -48,6 +53,29 @@ pub fn request(agent: &Agent, country: &str) -> Result<Vec<Found>, String> {
         }
     }
     Err(last)
+}
+
+/// The API gives no dates. The upload date from the image server is the closest thing to one.
+/// Microsoft uploads the photos in batches of about 40, so many share a day.
+pub fn upload_date<B>(response: &ureq::http::Response<B>) -> Option<String> {
+    sortable_date(response.headers().get("last-modified")?.to_str().ok()?)
+}
+
+/// Turns `Tue, 10 Mar 2026 06:30:51 GMT` into `2026-03-10 06:30:51`, which sorts as text.
+fn sortable_date(http_date: &str) -> Option<String> {
+    let parts: Vec<&str> = http_date.split_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = parts[..] else { return None };
+    let month = MONTHS.iter().position(|m| m[..3] == *month)? + 1;
+    let (day, year): (u32, u32) = (day.parse().ok()?, year.parse().ok()?);
+    Some(format!("{year:04}-{month:02}-{day:02} {time}"))
+}
+
+/// Turns `2026-03-10 06:30:51` into `10 March 2026`.
+pub fn readable_date(uploaded: &str) -> Option<String> {
+    let mut parts = uploaded.split_once(' ')?.0.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+    Some(format!("{} {month} {year}", day.trim_start_matches('0')))
 }
 
 pub fn parse(body: &str) -> Result<Vec<Found>, String> {
@@ -142,6 +170,17 @@ mod tests {
         let p = &parse(&body).unwrap()[0];
         assert_eq!(p.id, "ds_fjord_3840x2160");
         assert_eq!(p.place, "Fjord");
+    }
+
+    #[test]
+    fn reads_upload_dates() {
+        let date = sortable_date("Tue, 10 Mar 2026 06:30:51 GMT").unwrap();
+        assert_eq!(date, "2026-03-10 06:30:51");
+        assert_eq!(readable_date(&date).unwrap(), "10 March 2026");
+        assert_eq!(readable_date("2025-12-09 00:00:00").unwrap(), "9 December 2025");
+        for bad in ["", "yesterday", "Tue, 10 Foo 2026 06:30:51 GMT"] {
+            assert!(sortable_date(bad).is_none() && readable_date(bad).is_none());
+        }
     }
 
     #[test]

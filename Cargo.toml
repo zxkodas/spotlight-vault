@@ -1,6 +1,6 @@
 [package]
 name = "spotlight-vault"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 description = "Collects Windows Spotlight photos into a local folder and shows them in a native window"

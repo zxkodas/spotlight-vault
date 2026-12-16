@@ -12,17 +12,23 @@ pub struct Photo {
     pub title: String,
     pub story: String,
     pub credit: String,
-    pub file: String,
+    /// When Microsoft uploaded it, like `2026-03-10 06:30:51`.
+    pub uploaded: Option<String>,
+    pub image_url: String,
+    /// The 4K file in `images\`, once someone asked for it.
+    pub file: Option<String>,
     pub bytes: u64,
     pub favorite: bool,
     pub recent: bool,
     pub haystack: String,
 }
 
-pub struct Job {
-    pub id: String,
-    pub place: String,
-    pub url: String,
+/// The numbers are stored in `meta`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Order {
+    Arrival = 0,
+    Newest = 1,
+    Oldest = 2,
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -47,11 +53,21 @@ impl Db {
                  first_fill INTEGER NOT NULL,
                  attempts INTEGER NOT NULL DEFAULT 0,
                  file TEXT, bytes INTEGER NOT NULL DEFAULT 0, added INTEGER,
-                 favorite INTEGER NOT NULL DEFAULT 0
+                 favorite INTEGER NOT NULL DEFAULT 0,
+                 uploaded TEXT
              );
              CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
         )
         .map_err(text)?;
+        // Vaults from version 1.0 have no upload dates. The window and the daily task may both
+        // get here at once, so an error only counts if the column is still missing afterwards.
+        let dated = || db.prepare("SELECT uploaded FROM photos LIMIT 0").is_ok();
+        if !dated()
+            && let Err(e) = db.execute_batch("ALTER TABLE photos ADD COLUMN uploaded TEXT")
+            && !dated()
+        {
+            return Err(text(e));
+        }
         Ok(Self(db))
     }
 
@@ -59,56 +75,56 @@ impl Db {
     pub fn discover(&self, p: &Found, first_fill: bool) -> Result<bool> {
         self.0
             .execute(
-                "INSERT INTO photos (id, place, title, story, credit, image_url, portrait_url, first_fill)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (id) DO NOTHING",
+                "INSERT INTO photos (id, place, title, story, credit, image_url, portrait_url, first_fill, added)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, unixepoch()) ON CONFLICT (id) DO NOTHING",
                 params![p.id, p.place, p.title, p.story, p.credit, p.image_url, p.portrait_url, first_fill],
             )
             .map(|rows| rows == 1)
             .map_err(text)
     }
 
-    /// Photos that were found but not downloaded yet, for example after a pause.
-    pub fn pending(&self) -> Result<Vec<Job>> {
-        let mut q = self
-            .0
-            .prepare("SELECT id, place, image_url FROM photos WHERE file IS NULL AND attempts < 10 ORDER BY seq")
-            .map_err(text)?;
-        let rows = q
-            .query_map([], |r| Ok(Job { id: r.get(0)?, place: r.get(1)?, url: r.get(2)? }))
-            .map_err(text)?;
-        rows.collect::<rusqlite::Result<_>>().map_err(text)
-    }
-
-    pub fn saved(&self, id: &str, file: &str, bytes: u64) -> Result<()> {
+    /// Records the 4K file. It leaves `added` alone, so the photo keeps its place in the grid.
+    pub fn saved(&self, id: &str, file: &str, bytes: u64, uploaded: Option<&str>) -> Result<()> {
         self.run(
-            "UPDATE photos SET file = ?2, bytes = ?3, added = unixepoch() WHERE id = ?1",
-            params![id, file, bytes as i64],
+            "UPDATE photos SET file = ?2, bytes = ?3, uploaded = COALESCE(?4, uploaded) WHERE id = ?1",
+            params![id, file, bytes as i64, uploaded],
         )
     }
 
-    pub fn failed(&self, id: &str) -> Result<()> {
-        self.run("UPDATE photos SET attempts = attempts + 1 WHERE id = ?1", params![id])
+    /// Photos without an upload date, as pairs of id and URL.
+    pub fn undated(&self) -> Result<Vec<(String, String)>> {
+        let mut q = self
+            .0
+            .prepare("SELECT id, image_url FROM photos WHERE uploaded IS NULL")
+            .map_err(text)?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(text)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(text)
     }
 
-    pub fn download_again(&self, id: &str) -> Result<()> {
-        self.run("UPDATE photos SET file = NULL, attempts = 0 WHERE id = ?1", params![id])
+    pub fn set_uploaded(&self, id: &str, uploaded: &str) -> Result<()> {
+        self.run("UPDATE photos SET uploaded = ?2 WHERE id = ?1", params![id, uploaded])
     }
 
     pub fn set_favorite(&self, id: &str, on: bool) -> Result<()> {
         self.run("UPDATE photos SET favorite = ?2 WHERE id = ?1", params![id, on])
     }
 
-    /// Later arrivals come first. First-fill photos keep arrival order, so the
-    /// grid grows at the end and does not shift while the fill is running.
-    pub fn photos(&self) -> Result<Vec<Photo>> {
+    pub fn photos(&self, order: Order) -> Result<Vec<Photo>> {
+        // Version 1.0 left `added` empty until a photo was downloaded.
+        let order = match order {
+            // Later arrivals come first. First-fill photos keep arrival order, so the
+            // grid grows at the end and does not shift while the fill is running.
+            Order::Arrival => "first_fill, IFNULL(CASE first_fill WHEN 0 THEN -added ELSE added END, unixepoch()), seq",
+            Order::Newest => "uploaded IS NULL, uploaded DESC, seq",
+            Order::Oldest => "uploaded IS NULL, uploaded, seq",
+        };
         let mut q = self
             .0
-            .prepare(
+            .prepare(&format!(
                 "SELECT id, place, title, story, credit, file, bytes, favorite,
-                        first_fill = 0 AND added > unixepoch() - 14 * 86400
-                 FROM photos WHERE file IS NOT NULL
-                 ORDER BY first_fill, CASE first_fill WHEN 0 THEN -added ELSE added END, seq",
-            )
+                        first_fill = 0 AND IFNULL(added, 0) > unixepoch() - 14 * 86400, uploaded, image_url
+                 FROM photos ORDER BY {order}"
+            ))
             .map_err(text)?;
         let rows = q
             .query_map([], |r| {
@@ -121,6 +137,8 @@ impl Db {
                     bytes: r.get::<_, i64>(6)? as u64,
                     favorite: r.get(7)?,
                     recent: r.get(8)?,
+                    uploaded: r.get(9)?,
+                    image_url: r.get(10)?,
                     place,
                     title,
                     story,
@@ -188,27 +206,61 @@ mod tests {
     }
 
     #[test]
-    fn keeps_one_copy_and_resumes_pending() {
+    fn keeps_one_copy_and_its_place_in_the_grid() {
         let dir = std::env::temp_dir().join(format!("spotlight-vault-db-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir).unwrap();
         assert!(db.discover(&found("DS_One"), true).unwrap());
         assert!(!db.discover(&found("DS_One"), true).unwrap());
         assert!(!db.discover(&found("ds_one"), false).unwrap());
-        assert_eq!(db.pending().unwrap().len(), 1);
-        assert!(db.photos().unwrap().is_empty());
-
-        db.saved("DS_One", "one.jpg", 5).unwrap();
         db.set_favorite("DS_One", true).unwrap();
-        assert!(db.pending().unwrap().is_empty());
-        let photos = db.photos().unwrap();
-        assert!(photos[0].favorite && !photos[0].recent);
+        let photos = db.photos(Order::Arrival).unwrap();
+        assert!(photos.len() == 1 && photos[0].favorite && !photos[0].recent && photos[0].file.is_none());
         assert!(photos[0].haystack.contains("cafe in malaga"));
 
         db.discover(&found("DS_Two"), false).unwrap();
-        db.saved("DS_Two", "two.jpg", 5).unwrap();
-        let photos = db.photos().unwrap();
+        db.saved("DS_One", "one.jpg", 5, None).unwrap();
+        let photos = db.photos(Order::Arrival).unwrap();
         assert!(photos[0].id == "DS_Two" && photos[0].recent);
+        assert!(photos[1].file.as_deref() == Some("one.jpg") && !photos[1].recent);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn upgrades_a_1_0_vault_and_sorts_by_upload_date() {
+        let dir = std::env::temp_dir().join(format!("spotlight-vault-dates-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir).unwrap();
+        db.discover(&found("waiting"), false).unwrap();
+        db.0.execute_batch("UPDATE photos SET added = NULL; ALTER TABLE photos DROP COLUMN uploaded").unwrap();
+        drop(db);
+
+        let db = Db::open(&dir).unwrap();
+        let waiting = db.photos(Order::Arrival).unwrap();
+        assert!(waiting.len() == 1 && !waiting[0].recent, "a photo 1.0 never downloaded is shown");
+        db.run("DELETE FROM photos", []).unwrap();
+        for (id, uploaded) in [
+            ("undated", None),
+            ("old", Some("2025-06-19 08:00:00")),
+            ("new", Some("2026-08-10 08:00:00")),
+            ("middle", Some("2025-12-09 08:00:00")),
+        ] {
+            db.discover(&found(id), true).unwrap();
+            db.saved(id, "a.jpg", 5, uploaded).unwrap();
+        }
+        let ids = |order| db.photos(order).unwrap().into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(Order::Arrival), ["undated", "old", "new", "middle"]);
+        assert_eq!(ids(Order::Newest), ["new", "middle", "old", "undated"]);
+        assert_eq!(ids(Order::Oldest), ["old", "middle", "new", "undated"]);
+
+        assert_eq!(db.undated().unwrap().len(), 1);
+        db.set_uploaded("undated", "2025-01-01 08:00:00").unwrap();
+        assert!(db.undated().unwrap().is_empty());
+        assert_eq!(ids(Order::Oldest)[0], "undated");
+
+        db.saved("new", "a.jpg", 5, None).unwrap();
+        assert_eq!(ids(Order::Newest)[0], "new", "a missing date does not erase a known one");
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
