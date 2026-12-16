@@ -1,0 +1,19 @@
+{
+  "batchrsp": {
+    "ver": "1.0",
+    "items": [
+      {
+        "item": "{\"f\":\"raf\",\"v\":\"1.0\",\"ad\":{\"landscapeImage\":{\"asset\":\"https://photos.example/creativeservice/00000000-0000-0000-0000-000000000000_example_ridge_3840x2160.jpg\"},\"portraitImage\":{\"asset\":\"https://photos.example/creativeservice/00000000-0000-0000-0000-000000000000_example_ridge_1080x1920.jpg\"},\"iconLabel\":\"Learn about this picture\",\"iconHoverText\":\"Example Ridge, Nowhere\\r\\n© Example Photographer / Example Agency\\r\\nRight-click to learn more\",\"title\":\"Morning shift\",\"description\":\"A made-up story about Example Ridge, Nowhere.\",\"copyright\":\"© Example Photographer / Example Agency\",\"ctaText\":\"Learn more\",\"ctaUri\":\"microsoft-edge:https://www.bing.com/spotlight?spotlightid=DS_example_ridge&q=example&FORM=TEST\"}}"
+      },
+      {
+        "item": "{\"f\":\"raf\",\"v\":\"1.0\",\"ad\":{\"landscapeImage\":{\"asset\":\"https://photos.example/creativeservice/00000001-0000-0000-0000-000000000000_sample_lake_3840x2160.jpg\"},\"portraitImage\":{\"asset\":\"https://photos.example/creativeservice/00000001-0000-0000-0000-000000000000_sample_lake_1080x1920.jpg\"},\"iconLabel\":\"Learn about this picture\",\"iconHoverText\":\"Sample Lake, Nowhere\\r\\n© Example Photographer / Example Agency\\r\\nRight-click to learn more\",\"title\":\"Calm today\",\"description\":\"A made-up story about Sample Lake, Nowhere.\",\"copyright\":\"© Example Photographer / Example Agency\",\"ctaText\":\"Learn more\",\"ctaUri\":\"microsoft-edge:https://www.bing.com/spotlight?spotlightid=DS_sample_lake&q=example&FORM=TEST\"}}"
+      },
+      {
+        "item": "{\"f\":\"raf\",\"v\":\"1.0\",\"ad\":{\"landscapeImage\":{\"asset\":\"https://photos.example/creativeservice/00000002-0000-0000-0000-000000000000_test_dunes_3840x2160.jpg\"},\"portraitImage\":{\"asset\":\"https://photos.example/creativeservice/00000002-0000-0000-0000-000000000000_test_dunes_1080x1920.jpg\"},\"iconLabel\":\"Learn about this picture\",\"iconHoverText\":\"Test Dunes, Nowhere\\r\\n© Example Photographer / Example Agency\\r\\nRight-click to learn more\",\"title\":\"One more hill\",\"description\":\"A made-up story about Test Dunes, Nowhere.\",\"copyright\":\"© Example Photographer / Example Agency\",\"ctaText\":\"Learn more\",\"ctaUri\":\"microsoft-edge:https://www.bing.com/spotlight?spotlightid=DS_test_dunes&q=example&FORM=TEST\"}}"
+      },
+      {
+        "item": "{\"f\":\"raf\",\"v\":\"1.0\",\"ad\":{\"landscapeImage\":{\"asset\":\"https://photos.example/creativeservice/00000003-0000-0000-0000-000000000000_mock_bay_3840x2160.jpg\"},\"portraitImage\":{\"asset\":\"https://photos.example/creativeservice/00000003-0000-0000-0000-000000000000_mock_bay_1080x1920.jpg\"},\"iconLabel\":\"Learn about this picture\",\"iconHoverText\":\"Mock Bay, Nowhere\\r\\n© Example Photographer / Example Agency\\r\\nRight-click to learn more\",\"title\":\"Low tide\",\"description\":\"A made-up story about Mock Bay, Nowhere.\",\"copyright\":\"© Example Photographer / Example Agency\",\"ctaText\":\"Learn more\",\"ctaUri\":\"microsoft-edge:https://www.bing.com/spotlight?spotlightid=DS_mock_bay&q=example&FORM=TEST\"}}"
+      }
+    ]
+  }
+}
