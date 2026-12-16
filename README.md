@@ -38,3 +38,7 @@ cargo build --release
 They belong to their photographers and agencies, and the app saves each credit with the photo. Keep them for personal use. This repository contains none of them: the scenes in the screenshots were drawn as stand-ins.
 
 Thanks to [Spotlight-Downloader](https://github.com/ORelio/Spotlight-Downloader) for documenting the Spotlight API. This project is not affiliated with Microsoft.
+
+## License
+
+The code is under the [MIT license](LICENSE). The photos it downloads are not.
